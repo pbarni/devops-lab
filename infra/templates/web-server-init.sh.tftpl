@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+
+# 1. Start sample Nginx container
+docker run -d --name web --restart unless-stopped -p 80:80 nginx:alpine
+
+# 2. Configure pre-installed Grafana Alloy to ship Docker + Linux SSH auth logs
+cat <<'EOF' > /etc/alloy/config.alloy
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "5s"
+}
+
+discovery.relabel "containers" {
+  targets = []
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.docker.containers.targets
+  relabel_rules    = discovery.relabel.containers.rules
+  forward_to       = [loki.write.loki_server.receiver]
+  refresh_interval = "5s"
+}
+
+local.file_match "auth_log" {
+  path_targets = [{
+    __path__ = "/var/log/auth.log",
+    job      = "auth",
+    host     = "web-server",
+  }]
+}
+
+loki.source.file "auth_log" {
+  targets    = local.file_match.auth_log.targets
+  forward_to = [loki.write.loki_server.receiver]
+}
+
+loki.write "loki_server" {
+  endpoint {
+    url = "http://${log_server_ip}:3100/loki/api/v1/push"
+  }
+}
+EOF
+
+systemctl enable --now alloy

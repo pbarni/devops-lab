@@ -1,0 +1,48 @@
+name: Validate Infra & Configs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Setup Packer
+        uses: hashicorp/setup-packer@main
+
+      - name: Install Ansible
+        run: sudo apt-get update && sudo apt-get install -y ansible
+
+      - name: Check Docker Compose syntax
+        run: docker compose config -q
+
+      - name: Validate Ansible playbook syntax
+        run: ansible-playbook --syntax-check image/ansible/playbook.yml
+
+      - name: Check & Validate Packer
+        working-directory: image
+        run: |
+          packer fmt -check .
+          packer init .
+          packer validate -syntax-only .
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive
+
+      - name: Validate Terraform (secrets & infra)
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -t ed25519 -f ~/.ssh/logging-lab -N ""
+          terraform -chdir=secrets init -backend=false
+          terraform -chdir=secrets validate
+          terraform -chdir=infra init -backend=false
+          terraform -chdir=infra validate

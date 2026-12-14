@@ -1,0 +1,119 @@
+#!/bin/bash
+set -euo pipefail
+
+mkdir -p /opt/logging/logging/{loki,grafana/dashboards} /opt/logging/secrets/.generated
+
+echo "${loki_config_b64}"     | base64 -d > /opt/logging/logging/loki/loki-config.yaml
+echo "${datasources_b64}"     | base64 -d > /opt/logging/logging/grafana/datasources.yml
+echo "${dashboards_yml_b64}"  | base64 -d > /opt/logging/logging/grafana/dashboards.yml
+echo "${dashboard_json_b64}"  | base64 -d > /opt/logging/logging/grafana/dashboards/web-logs.json
+echo "${vault_agent_hcl_b64}" | base64 -d > /opt/logging/secrets/agent.hcl
+
+cat <<'EOF' > /opt/logging/docker-compose.yml
+services:
+  vault:
+    image: hashicorp/vault:latest
+    container_name: vault
+    restart: unless-stopped
+    environment:
+      - VAULT_DEV_ROOT_TOKEN_ID=dev-root-token
+      - VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200
+    networks:
+      - logging
+
+  vault-agent:
+    image: hashicorp/vault:latest
+    container_name: vault-agent
+    restart: unless-stopped
+    user: root
+    entrypoint: ["vault"]
+    command: ["agent", "-config=/vault/agent.hcl"]
+    volumes:
+      - ./secrets/agent.hcl:/vault/agent.hcl:ro
+      - ./secrets/.generated:/vault/auth:ro
+      - vault-secrets:/vault/secrets
+    depends_on:
+      - vault
+    healthcheck:
+      test: ["CMD", "test", "-f", "/vault/secrets/grafana_password"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    networks:
+      - logging
+
+  loki:
+    image: grafana/loki:3.7.0
+    container_name: loki
+    restart: unless-stopped
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ./logging/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - logging
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD__FILE=/vault/secrets/grafana_password
+    volumes:
+      - ./logging/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./logging/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./logging/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - vault-secrets:/vault/secrets:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      loki:
+        condition: service_started
+      vault-agent:
+        condition: service_healthy
+    networks:
+      - logging
+
+networks:
+  logging:
+
+volumes:
+  loki-data:
+  grafana-data:
+  vault-secrets:
+EOF
+
+cd /opt/logging
+
+# 1. Start Vault and wait until it's listening
+docker compose up -d vault
+until docker exec -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN=dev-root-token vault vault status >/dev/null 2>&1; do
+  sleep 2
+done
+
+# 2. Bootstrap Vault KV + AppRole + random Grafana password
+RANDOM_PW=$(openssl rand -hex 12)
+docker exec -i -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN=dev-root-token vault sh -s <<BOOTSTRAP
+vault secrets enable -path=logging kv-v2
+vault kv put logging/grafana admin_password="$RANDOM_PW"
+vault policy write logging-reader - <<'POLICY'
+path "logging/data/grafana" {
+  capabilities = ["read"]
+}
+POLICY
+vault auth enable approle
+vault write auth/approle/role/logging-stack token_policies=logging-reader token_ttl=1h
+vault read -field=role_id auth/approle/role/logging-stack/role-id > /tmp/role_id
+vault write -f -field=secret_id auth/approle/role/logging-stack/secret-id > /tmp/secret_id
+BOOTSTRAP
+
+docker cp vault:/tmp/role_id /opt/logging/secrets/.generated/role_id
+docker cp vault:/tmp/secret_id /opt/logging/secrets/.generated/secret_id
+docker exec vault rm -f /tmp/role_id /tmp/secret_id
+
+# 3. Boot Vault Agent, Loki, and Grafana
+docker compose up -d

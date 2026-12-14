@@ -1,0 +1,97 @@
+services:
+  vault:
+    image: hashicorp/vault:latest
+    container_name: vault
+    environment:
+      # Dev mode auto-unseals for local Compose testing only
+      - VAULT_DEV_ROOT_TOKEN_ID=dev-root-token
+      - VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200
+    ports:
+      - "8200:8200"
+    networks:
+      - logging
+
+  vault-agent:
+      image: hashicorp/vault:latest
+      container_name: vault-agent
+      user: root
+      entrypoint: ["vault"]
+      command: ["agent", "-config=/vault/agent.hcl"]
+      volumes:
+        - ./secrets/agent.hcl:/vault/agent.hcl:ro
+        - ./secrets/.generated:/vault/auth:ro
+        - vault-secrets:/vault/secrets
+      depends_on:
+        - vault
+      healthcheck:
+        test: ["CMD", "test", "-f", "/vault/secrets/grafana_password"]
+        interval: 2s
+        timeout: 2s
+        retries: 15
+      networks:
+        - logging
+
+  loki:
+    image: grafana/loki:3.7.0
+    container_name: loki
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ./logging/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - logging
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD__FILE=/vault/secrets/grafana_password
+    volumes:
+      - ./logging/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./logging/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./logging/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - vault-secrets:/vault/secrets:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      loki:
+        condition: service_started
+      vault-agent:
+        condition: service_healthy
+    networks:
+      - logging
+
+  alloy:
+    image: grafana/alloy:latest
+    container_name: alloy
+    user: root
+    command: run --server.http.listen-addr=0.0.0.0:12345 --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy
+    volumes:
+      - ./logging/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "12345:12345"
+    depends_on:
+      - loki
+    networks:
+      - logging
+
+  web:
+    image: nginx:alpine
+    container_name: web
+    ports:
+      - "8080:80"
+    networks:
+      - logging
+
+networks:
+  logging:
+
+volumes:
+  loki-data:
+  grafana-data:
+  vault-secrets:
