@@ -59,4 +59,3 @@ cd ../infra && terraform init && terraform apply
 # 3. Clean up when finished
 terraform destroy
 ```
-```
