@@ -98,7 +98,7 @@
       "datasource": { "type": "loki", "uid": "loki" },
       "options": { "showTime": true, "wrapLogMessage": true, "dedupStrategy": "none" },
       "targets": [
-        { "expr": "{job=\"auth\"} |= \"sshd\"", "refId": "A" }
+        { "expr": "{job=\"auth\"} |= \"sshd\" != \"Server listening\"", "refId": "A" }
       ]
     },
     {
