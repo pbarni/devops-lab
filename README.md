@@ -2,10 +2,28 @@
 
 Automated centralized logging stack built with **Packer, Ansible, Terraform, HashiCorp Vault, Docker, and Grafana / Loki / Alloy**.
 
-Servers launched from the base image automatically ship their container logs and Linux SSH authentication logs (`/var/log/auth.log`) to a central logging server over a private VPC network—with no plaintext passwords committed to Git.
+Every server or container automatically ships its logs to a central dashboard without storing plaintext credentials in Git.
 
 ## Architecture
 
+### Local (Docker)
+```mermaid
+flowchart LR
+    subgraph Docker["Local Docker Network"]
+        Web["web, web-2, web-3 (Nginx)"]
+        Alloy["Grafana Alloy"]
+        Loki["Loki (:3100)"]
+        Grafana["Grafana (:3000)"]
+        Vault["Vault + Vault Agent"]
+
+        Web -->|"Docker socket"| Alloy
+        Alloy -->|"Push logs"| Loki
+        Loki --> Grafana
+        Vault -->|"Injects admin password"| Grafana
+    end
+```
+
+### Cloud (AWS)
 ```mermaid
 flowchart LR
     subgraph AWS["AWS VPC — eu-north-1 (10.0.0.0/16)"]
@@ -21,7 +39,7 @@ flowchart LR
             Loki["Loki (:3100)"]
             Grafana["Grafana (:3000)"]
             Vault["Vault + Vault Agent"]
-            Vault -->|injects admin password| Grafana
+            Vault -->|"Injects admin password"| Grafana
             Loki --> Grafana
         end
 
@@ -29,73 +47,112 @@ flowchart LR
     end
 ```
 
-## Repo Structure
+* **Grafana Alloy:** Collects Docker container stdout/stderr logs and `/var/log/auth.log` (on EC2), forwarding them to Loki.
+* **Loki:** Stores and indexes incoming log streams.
+* **Grafana:** Loads a pre-configured **Server & Security Overview** dashboard as its home screen (request counts, `4xx`/`5xx` error logs, per-server traffic, SSH `sshd` events, and stack warnings).
+* **Vault & Vault Agent:** Generates and injects Grafana's admin password at runtime via AppRole authentication.
+
+## Repository Layout
 
 ```text
 .
-├── image/                  # Packer + Ansible: bakes Ubuntu 24.04 AMI (Docker, Alloy, SSH hardening)
-├── infra/                  # Terraform: VPC, security groups, log-server & web-server EC2s
-├── secrets/                # Vault Terraform config + Vault Agent template (AppRole auth)
-├── logging/                # Loki config, Alloy config, Grafana provisioning & dashboard JSON
-├── .github/workflows/      # GitHub Actions CI: formats & validates all configs on push
-└── docker-compose.yml      # Local multi-container test environment (Vault, Loki, Grafana, Alloy, 3x Nginx)
+├── image/                  # Packer + Ansible: Ubuntu 24.04 AMI with Docker, Alloy, and SSH hardening
+├── infra/                  # Terraform (AWS provider): VPC, security groups, log-server, web-server
+├── secrets/                # Terraform (Vault provider): KV store, policies, AppRole, password generation
+├── logging/                # Loki, Alloy, and Grafana provisioning configs and dashboard JSON
+├── .github/workflows/      # GitHub Actions CI: formatting and syntax validation on push/PR
+└── docker-compose.yml      # Local stack (Vault, Vault Agent, Loki, Grafana, Alloy, 3x Nginx)
 ```
-
-## What It Shows in Grafana
-
-Grafana opens directly onto the **Server & Security Overview** dashboard, filtered for signal over noise:
-* **KPI Cards:** Total Web Requests (15m), HTTP 4xx/5xx Errors, and Failed SSH Logins
-* **Web Errors Only:** Shows `4xx`/`5xx` requests tagged by container (`web`, `web-2`, `web-3`) without `200 OK` clutter
-* **Requests per Minute (by Server):** Live traffic split per Nginx container
-* **SSH Login Activity:** Filtered strictly to `sshd` events from `/var/log/auth.log` (AWS)
-* **Infra Errors Only:** Catches `error`/`warn` events across Vault, Loki, and Alloy
 
 ---
 
-## Quick Start
+## Scenario 1: Local Docker Environment
 
-### Option A: Local Test Stack (Docker Compose)
-Spins up Vault, Vault Agent, Loki, Grafana, Alloy, and 3 Nginx containers (`:8080`, `:8081`, `:8082`):
+Runs the entire stack locally inside Docker containers. Includes a two-step test starting with 1 web container and scaling to 3 to verify Alloy's automatic container discovery.
 
+### Prerequisites
+* `docker` and `docker compose`
+* `terraform` (used by `secrets/` via the HashiCorp Vault provider)
+
+### 1. Start Vault and Generate Secrets
 ```bash
-# 1. Start Vault first
 docker compose up -d vault
-
-# 2. Let Terraform configure Vault AppRole & generate a random Grafana password
-terraform -chdir=secrets init && terraform -chdir=secrets apply -auto-approve
-
-# 3. Boot the rest of the stack
-docker compose up -d
-
-# 4. Print the generated Grafana password & generate sample traffic
-docker exec grafana cat /vault/secrets/grafana_password
-curl -s -o /dev/null http://localhost:8080
-curl -s -o /dev/null http://localhost:8081/test-404
-curl -s -o /dev/null http://localhost:8082/test-404
+terraform -chdir=secrets init
+terraform -chdir=secrets apply -auto-approve
 ```
 
-Open `http://localhost:3000` (`admin` + printed password). Clean up with `docker compose down -v`.
+### 2. Start 1 Web Container (`web`) and Verify
+```bash
+docker compose up -d grafana alloy web
+sleep 5
+
+# Retrieve the Vault-generated Grafana password
+docker exec grafana cat /vault/secrets/grafana_password
+
+# Generate one 200 and one 404 request on :8080
+curl -s -o /dev/null http://localhost:8080
+curl -s -o /dev/null http://localhost:8080/err-1
+```
+Open `http://localhost:3000` and log in as `admin` with the printed password. The dashboard displays **Web Requests = 2**, **HTTP Errors = 1**, and traffic for `web`.
+
+### 3. Add 2 More Web Containers (`web-2`, `web-3`) and Verify
+```bash
+docker compose up -d
+sleep 5
+
+curl -s -o /dev/null http://localhost:8081
+curl -s -o /dev/null http://localhost:8081/err-2
+curl -s -o /dev/null http://localhost:8082
+curl -s -o /dev/null http://localhost:8082/err-3
+```
+Grafana automatically refreshes every 5 seconds, updating totals to **Web Requests = 6**, **HTTP Errors = 3**, and displaying `web`, `web-2`, and `web-3` as separate series.
+
+### 4. Clean Up
+```bash
+docker compose down -v
+```
 
 ---
 
-### Option B: AWS Deployment (`eu-north-1`)
+## Scenario 2: AWS Deployment (`eu-north-1`)
 
-#### Prerequisites
-* `aws` CLI v2, `packer`, `terraform`, and `ansible` installed
-* AWS credentials configured (`aws configure` with region `eu-north-1`)
-* SSH key created at `~/.ssh/logging-lab`:
+Builds a reusable Ubuntu 24.04 AMI with Packer and Ansible, then deploys a two-node setup (`log-server` and `web-server`) into a dedicated VPC with Terraform.
+
+### Prerequisites
+* `aws` CLI v2, `packer`, `terraform`, and `ansible`
+* AWS credentials configured for `eu-north-1` (`aws configure`)
+* SSH keypair at `~/.ssh/logging-lab`:
   ```bash
   ssh-keygen -t ed25519 -f ~/.ssh/logging-lab -N ""
+  chmod 400 ~/.ssh/logging-lab
   ```
 
-#### Deploy
+### 1. Bake the Base AMI
 ```bash
-# 1. Bake the base Ubuntu AMI (Docker + Alloy + SSH hardening)
-cd image && packer init . && packer build .
+cd image
+packer init .
+packer build .
+```
 
-# 2. Provision VPC, security groups (SSH & Grafana locked to your IP), and EC2s
-cd ../infra && terraform init && terraform apply
+### 2. Provision Infrastructure
+```bash
+cd ../infra
+terraform init
+terraform apply
+```
+Terraform outputs `grafana_url`, `web_url`, and `get_grafana_password_cmd`. SSH (`22`) and Grafana (`3000`) are restricted to the deployer's public IP; Loki (`3100`) is open only within the VPC (`10.0.0.0/16`).
 
-# 3. Tear down everything when finished
+### 3. Verify
+Wait ~60–75 seconds after `terraform apply` for container initialization on `log-server`, then run the command printed by `get_grafana_password_cmd` and generate sample traffic:
+
+```bash
+curl -s -o /dev/null <WEB_URL>
+curl -s -o /dev/null <WEB_URL>/not-found
+ssh -o PubkeyAuthentication=no -o ConnectTimeout=5 testuser@<WEB_IP> || true
+```
+Open `<GRAFANA_URL>` (`admin` + retrieved password) to view both the Nginx logs and the failed `sshd` attempt from `/var/log/auth.log`.
+
+### 4. Tear Down
+```bash
 terraform destroy
 ```
