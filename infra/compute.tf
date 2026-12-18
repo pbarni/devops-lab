@@ -1,3 +1,8 @@
+variable "web_count" {
+  type    = number
+  default = 1
+}
+
 # Automatically pick the newest AMI baked by Packer
 data "aws_ami" "logging_base" {
   most_recent = true
@@ -41,23 +46,23 @@ resource "aws_instance" "log_server" {
 }
 
 resource "aws_instance" "web_server" {
+  count                       = var.web_count
   ami                         = data.aws_ami.logging_base.id
   instance_type               = "t3.micro"
   subnet_id                   = aws_subnet.public.id
-  private_ip                  = "10.0.1.20"
+  private_ip                  = "10.0.1.${20 + count.index}"
   vpc_security_group_ids      = [aws_security_group.web_server.id]
   key_name                    = aws_key_pair.lab.key_name
   associate_public_ip_address = true
   user_data_replace_on_change = true
-  root_block_device {
-    volume_size = 16
-    volume_type = "gp3"
-  }
-  depends_on = [aws_instance.log_server]
+  depends_on                  = [aws_instance.log_server]
 
   user_data = templatefile("${path.module}/templates/web-server-init.sh.tftpl", {
     log_server_ip = aws_instance.log_server.private_ip
+    server_name   = count.index == 0 ? "web" : "web-${count.index + 1}"
   })
 
-  tags = { Name = "web-server" }
+  tags = {
+    Name = count.index == 0 ? "web-server" : "web-server-${count.index + 1}"
+  }
 }

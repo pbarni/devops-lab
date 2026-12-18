@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # 1. Start sample Nginx container
-docker run -d --name web --restart unless-stopped -p 80:80 nginx:alpine
+docker run -d --name "${server_name}" --restart unless-stopped -p 80:80 nginx:alpine
 
 # 2. Configure pre-installed Grafana Alloy to ship Docker + Linux SSH auth logs
-cat <<'EOF' > /etc/alloy/config.alloy
+cat <<'ALLOY' > /etc/alloy/config.alloy
 discovery.docker "containers" {
   host             = "unix:///var/run/docker.sock"
   refresh_interval = "5s"
@@ -33,7 +33,7 @@ local.file_match "auth_log" {
   path_targets = [{
     __path__ = "/var/log/auth.log",
     job      = "auth",
-    host     = "web-server",
+    host     = "${server_name}",
   }]
 }
 
@@ -47,6 +47,6 @@ loki.write "loki_server" {
     url = "http://${log_server_ip}:3100/loki/api/v1/push"
   }
 }
-EOF
+ALLOY
 
 systemctl enable --now alloy
