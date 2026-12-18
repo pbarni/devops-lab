@@ -3,7 +3,6 @@ services:
     image: hashicorp/vault:latest
     container_name: vault
     environment:
-      # Dev mode auto-unseals for local Compose testing only
       - VAULT_DEV_ROOT_TOKEN_ID=dev-root-token
       - VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200
     ports:
@@ -12,24 +11,24 @@ services:
       - logging
 
   vault-agent:
-      image: hashicorp/vault:latest
-      container_name: vault-agent
-      user: root
-      entrypoint: ["vault"]
-      command: ["agent", "-config=/vault/agent.hcl"]
-      volumes:
-        - ./secrets/agent.hcl:/vault/agent.hcl:ro
-        - ./secrets/.generated:/vault/auth:ro
-        - vault-secrets:/vault/secrets
-      depends_on:
-        - vault
-      healthcheck:
-        test: ["CMD", "test", "-f", "/vault/secrets/grafana_password"]
-        interval: 2s
-        timeout: 2s
-        retries: 15
-      networks:
-        - logging
+    image: hashicorp/vault:latest
+    container_name: vault-agent
+    user: root
+    entrypoint: ["vault"]
+    command: ["agent", "-config=/vault/agent.hcl"]
+    volumes:
+      - ./secrets/agent.hcl:/vault/agent.hcl:ro
+      - ./secrets/.generated:/vault/auth:ro
+      - vault-secrets:/vault/secrets
+    depends_on:
+      - vault
+    healthcheck:
+      test: ["CMD", "test", "-f", "/vault/secrets/grafana_password"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    networks:
+      - logging
 
   loki:
     image: grafana/loki:3.7.0
@@ -49,6 +48,7 @@ services:
     environment:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD__FILE=/vault/secrets/grafana_password
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/web-logs.json
     volumes:
       - ./logging/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
       - ./logging/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
@@ -85,6 +85,22 @@ services:
     container_name: web
     ports:
       - "8080:80"
+    networks:
+      - logging
+
+  web-2:
+    image: nginx:alpine
+    container_name: web-2
+    ports:
+      - "8081:80"
+    networks:
+      - logging
+
+  web-3:
+    image: nginx:alpine
+    container_name: web-3
+    ports:
+      - "8082:80"
     networks:
       - logging
 

@@ -62,6 +62,7 @@ services:
     environment:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD__FILE=/vault/secrets/grafana_password
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/web-logs.json
     volumes:
       - ./logging/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
       - ./logging/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
